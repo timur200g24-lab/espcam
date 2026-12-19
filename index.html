@@ -1,190 +1,109 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="ru">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>ESP32-CAM Bluetooth</title>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ESP32-CAM 5 FPS</title>
   <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
-      font-family: sans-serif;
       background: #111;
       color: #eee;
-      max-width: 760px;
-      margin: 24px auto;
-      padding: 0 16px;
-      text-align: center;
-    }
-    .row {
+      font-family: system-ui, sans-serif;
       display: flex;
-      gap: 8px;
+      flex-direction: column;
+      align-items: center;
       justify-content: center;
-      flex-wrap: wrap;
-      margin-bottom: 12px;
+      min-height: 100vh;
+      gap: 12px;
+      padding: 16px;
     }
-    button, a.btn {
-      font-size: 15px;
-      padding: 10px 16px;
-      border-radius: 6px;
-      border: 1px solid #444;
-      background: #222;
-      color: #eee;
-      cursor: pointer;
-      text-decoration: none;
-    }
-    button:hover, a.btn:hover { background: #333; }
-    button:disabled { opacity: 0.45; cursor: not-allowed; }
-    #status { color: #9ecbff; margin: 10px 0; }
-    #preview {
-      max-width: 100%;
-      max-height: 460px;
-      border-radius: 8px;
-      border: 1px solid #333;
+    .frame-wrap {
+      position: relative;
+      width: min(92vw, 640px);
+      aspect-ratio: 4 / 3;
       background: #000;
-      display: none;
-      margin: 0 auto 12px;
+      border: 1px solid #333;
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    img {
+      width: 100%;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+    .bar {
+      width: min(92vw, 640px);
+      display: flex;
+      justify-content: space-between;
+      font-size: 14px;
+      color: #aaa;
     }
   </style>
 </head>
 <body>
-  <h3>ESP32-CAM (Web Bluetooth)</h3>
-  <div class="row">
-    <button id="btnConnect" onclick="connectBT()">Выбрать Bluetooth</button>
-    <button id="btnSnap" onclick="sendSnap()" disabled>Снять фото</button>
-    <a id="btnDownload" class="btn" style="display:none;" download="esp32_photo.jpg">Скачать JPG</a>
+  <div class="frame-wrap">
+    <img id="cam" alt="Stream" />
   </div>
-  <div id="status">Отключено</div>
-  <img id="preview" alt="Фото с ESP32-CAM">
+  <div class="bar">
+    <span id="status">Старт...</span>
+    <span id="fps">0.0 FPS</span>
+  </div>
 
   <script>
-    // Стандартный Nordic UART Service (NUS) для BLE
-    const SERVICE_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
-    const RX_CHAR_UUID = '6e400002-b5a3-f393-e0a9-e50e24dcca9e'; // запись команд (PC -> ESP32)
-    const TX_CHAR_UUID = '6e400003-b5a3-f393-e0a9-e50e24dcca9e'; // уведомления (ESP32 -> PC)
+    const CAM_URL = "http://192.168.4.1/jpg"; // при необходимости смени на /capture или /rgb565
+    const INTERVAL_MS = 200; // 5 кадров в секунду
 
-    let device = null;
-    let rxChar = null;
-    let txChar = null;
+    const img = document.getElementById("cam");
+    const statusEl = document.getElementById("status");
+    const fpsEl = document.getElementById("fps");
 
-    // Буфер приёма: заголовок "IMG" + uint32 LE длина + JPEG
-    let recvBuf = new Uint8Array(0);
-    let expectedLen = null;
-    let photoCount = 0;
+    let busy = false;
+    let frames = 0;
+    let lastFpsTime = performance.now();
 
-    function setStatus(text) {
-      document.getElementById('status').textContent = text;
+    function tick() {
+      if (busy) return;
+      busy = true;
+
+      const next = new Image();
+      const timeout = setTimeout(() => {
+        next.src = "";
+        busy = false;
+        statusEl.textContent = "Таймаут кадра";
+      }, 1800);
+
+      next.onload = () => {
+        clearTimeout(timeout);
+        img.src = next.src;
+        busy = false;
+        frames++;
+        statusEl.textContent = "Онлайн";
+      };
+
+      next.onerror = () => {
+        clearTimeout(timeout);
+        busy = false;
+        statusEl.textContent = "Нет кадра, повтор...";
+      };
+
+      const sep = CAM_URL.includes("?") ? "&" : "?";
+      next.src = `${CAM_URL}${sep}t=${Date.now()}`;
     }
 
-    function appendBytes(a, b) {
-      const out = new Uint8Array(a.length + b.length);
-      out.set(a, 0);
-      out.set(b, a.length);
-      return out;
-    }
-
-    function handleChunk(event) {
-      const chunk = new Uint8Array(event.target.value.buffer);
-      recvBuf = appendBytes(recvBuf, chunk);
-
-      while (true) {
-        if (expectedLen === null) {
-          if (recvBuf.length < 7) return;
-          // Ищем маркер "IMG"
-          let idx = -1;
-          for (let i = 0; i <= recvBuf.length - 3; i++) {
-            if (recvBuf[i] === 73 && recvBuf[i + 1] === 77 && recvBuf[i + 2] === 71) {
-              idx = i;
-              break;
-            }
-          }
-          if (idx === -1) {
-            recvBuf = recvBuf.slice(Math.max(0, recvBuf.length - 2));
-            return;
-          }
-          if (idx > 0) recvBuf = recvBuf.slice(idx);
-          if (recvBuf.length < 7) return;
-
-          const dv = new DataView(recvBuf.buffer, recvBuf.byteOffset + 3, 4);
-          expectedLen = dv.getUint32(0, true);
-          recvBuf = recvBuf.slice(7);
-
-          if (expectedLen === 0 || expectedLen > 250000) {
-            expectedLen = null;
-            continue;
-          }
-          setStatus(`Приём фото... 0 / ${expectedLen} байт`);
-        }
-
-        if (recvBuf.length < expectedLen) {
-          setStatus(`Приём фото... ${recvBuf.length} / ${expectedLen} байт`);
-          return;
-        }
-
-        const jpgBytes = recvBuf.slice(0, expectedLen);
-        recvBuf = recvBuf.slice(expectedLen);
-        expectedLen = null;
-        showPhoto(jpgBytes);
+    setInterval(() => {
+      const now = performance.now();
+      const dt = (now - lastFpsTime) / 1000;
+      if (dt >= 1) {
+        fpsEl.textContent = `${(frames / dt).toFixed(1)} FPS`;
+        frames = 0;
+        lastFpsTime = now;
       }
-    }
+    }, 500);
 
-    function showPhoto(bytes) {
-      photoCount++;
-      const blob = new Blob([bytes], { type: 'image/jpeg' });
-      const url = URL.createObjectURL(blob);
-
-      const img = document.getElementById('preview');
-      img.src = url;
-      img.style.display = 'block';
-
-      const dl = document.getElementById('btnDownload');
-      dl.href = url;
-      dl.download = `photo_${photoCount}.jpg`;
-      dl.style.display = 'inline-block';
-
-      setStatus(`Фото #${photoCount} получено (${bytes.length} байт)`);
-    }
-
-    async function connectBT() {
-      if (!navigator.bluetooth) {
-        setStatus('Web Bluetooth не поддерживается. Открой в Chrome/Edge.');
-        return;
-      }
-      try {
-        setStatus('Выбор устройства...');
-        device = await navigator.bluetooth.requestDevice({
-          filters: [{ namePrefix: 'ESP32' }],
-          optionalServices: [SERVICE_UUID]
-        });
-
-        device.addEventListener('gattserverdisconnected', () => {
-          document.getElementById('btnSnap').disabled = true;
-          setStatus('Отключено');
-        });
-
-        const server = await device.gatt.connect();
-        const service = await server.getPrimaryService(SERVICE_UUID);
-        rxChar = await service.getCharacteristic(RX_CHAR_UUID);
-        txChar = await service.getCharacteristic(TX_CHAR_UUID);
-
-        await txChar.startNotifications();
-        txChar.addEventListener('characteristicvaluechanged', handleChunk);
-
-        document.getElementById('btnSnap').disabled = false;
-        setStatus(`Подключено: ${device.name}`);
-      } catch (err) {
-        setStatus('Ошибка: ' + err.message);
-      }
-    }
-
-    async function sendSnap() {
-      if (!rxChar) return;
-      try {
-        const data = new TextEncoder().encode('SNAP\n');
-        await rxChar.writeValue(data);
-        setStatus('Запрос кадра отправлен...');
-      } catch (err) {
-        setStatus('Ошибка отправки: ' + err.message);
-      }
-    }
+    tick();
+    setInterval(tick, INTERVAL_MS);
   </script>
 </body>
 </html>
