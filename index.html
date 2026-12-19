@@ -1,44 +1,190 @@
-import struct
-import time
-import serial
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ESP32-CAM Bluetooth</title>
+  <style>
+    body {
+      font-family: sans-serif;
+      background: #111;
+      color: #eee;
+      max-width: 760px;
+      margin: 24px auto;
+      padding: 0 16px;
+      text-align: center;
+    }
+    .row {
+      display: flex;
+      gap: 8px;
+      justify-content: center;
+      flex-wrap: wrap;
+      margin-bottom: 12px;
+    }
+    button, a.btn {
+      font-size: 15px;
+      padding: 10px 16px;
+      border-radius: 6px;
+      border: 1px solid #444;
+      background: #222;
+      color: #eee;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    button:hover, a.btn:hover { background: #333; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    #status { color: #9ecbff; margin: 10px 0; }
+    #preview {
+      max-width: 100%;
+      max-height: 460px;
+      border-radius: 8px;
+      border: 1px solid #333;
+      background: #000;
+      display: none;
+      margin: 0 auto 12px;
+    }
+  </style>
+</head>
+<body>
+  <h3>ESP32-CAM (Web Bluetooth)</h3>
+  <div class="row">
+    <button id="btnConnect" onclick="connectBT()">Выбрать Bluetooth</button>
+    <button id="btnSnap" onclick="sendSnap()" disabled>Снять фото</button>
+    <a id="btnDownload" class="btn" style="display:none;" download="esp32_photo.jpg">Скачать JPG</a>
+  </div>
+  <div id="status">Отключено</div>
+  <img id="preview" alt="Фото с ESP32-CAM">
 
-PORT = "COM6"  # замени на свой BT COM-порт
-ser = serial.Serial(PORT, 115200, timeout=5)
-idx = 0
+  <script>
+    // Стандартный Nordic UART Service (NUS) для BLE
+    const SERVICE_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+    const RX_CHAR_UUID = '6e400002-b5a3-f393-e0a9-e50e24dcca9e'; // запись команд (PC -> ESP32)
+    const TX_CHAR_UUID = '6e400003-b5a3-f393-e0a9-e50e24dcca9e'; // уведомления (ESP32 -> PC)
 
-def read_exact(n: int) -> bytes:
-    buf = bytearray()
-    while len(buf) < n:
-        chunk = ser.read(n - len(buf))
-        if not chunk:
-            raise TimeoutError("BT timeout")
-        buf.extend(chunk)
-    return bytes(buf)
+    let device = null;
+    let rxChar = null;
+    let txChar = null;
 
-print("Жду фото по Bluetooth (нажми BOOT на ESP32-CAM)...")
-while True:
-    b = ser.read(1)
-    if b != b"I":
-        continue
-    if ser.read(2) != b"MG":
-        continue
+    // Буфер приёма: заголовок "IMG" + uint32 LE длина + JPEG
+    let recvBuf = new Uint8Array(0);
+    let expectedLen = null;
+    let photoCount = 0;
 
-    (size,) = struct.unpack("<I", read_exact(4))
-    if size == 0 or size > 200_000:
-        continue
+    function setStatus(text) {
+      document.getElementById('status').textContent = text;
+    }
 
-    jpg = read_exact(size)
-    idx += 1
-    fname = f"photo_{idx}.jpg"
-    with open(fname, "wb") as f:
-        f.write(jpg)
+    function appendBytes(a, b) {
+      const out = new Uint8Array(a.length + b.length);
+      out.set(a, 0);
+      out.set(b, a.length);
+      return out;
+    }
 
-    with open("index.html", "w", encoding="utf-8") as h:
-        h.write(
-            f"<!doctype html><meta charset='utf-8'>"
-            f"<body style='background:#111;color:#eee;text-align:center;font-family:sans-serif'>"
-            f"<h3>Кадр #{idx} ({size} байт)</h3>"
-            f"<img src='{fname}?t={int(time.time())}' style='max-width:95%'>"
-            f"</body>"
-        )
-    print(f"Сохранено: {fname} ({size} байт)")
+    function handleChunk(event) {
+      const chunk = new Uint8Array(event.target.value.buffer);
+      recvBuf = appendBytes(recvBuf, chunk);
+
+      while (true) {
+        if (expectedLen === null) {
+          if (recvBuf.length < 7) return;
+          // Ищем маркер "IMG"
+          let idx = -1;
+          for (let i = 0; i <= recvBuf.length - 3; i++) {
+            if (recvBuf[i] === 73 && recvBuf[i + 1] === 77 && recvBuf[i + 2] === 71) {
+              idx = i;
+              break;
+            }
+          }
+          if (idx === -1) {
+            recvBuf = recvBuf.slice(Math.max(0, recvBuf.length - 2));
+            return;
+          }
+          if (idx > 0) recvBuf = recvBuf.slice(idx);
+          if (recvBuf.length < 7) return;
+
+          const dv = new DataView(recvBuf.buffer, recvBuf.byteOffset + 3, 4);
+          expectedLen = dv.getUint32(0, true);
+          recvBuf = recvBuf.slice(7);
+
+          if (expectedLen === 0 || expectedLen > 250000) {
+            expectedLen = null;
+            continue;
+          }
+          setStatus(`Приём фото... 0 / ${expectedLen} байт`);
+        }
+
+        if (recvBuf.length < expectedLen) {
+          setStatus(`Приём фото... ${recvBuf.length} / ${expectedLen} байт`);
+          return;
+        }
+
+        const jpgBytes = recvBuf.slice(0, expectedLen);
+        recvBuf = recvBuf.slice(expectedLen);
+        expectedLen = null;
+        showPhoto(jpgBytes);
+      }
+    }
+
+    function showPhoto(bytes) {
+      photoCount++;
+      const blob = new Blob([bytes], { type: 'image/jpeg' });
+      const url = URL.createObjectURL(blob);
+
+      const img = document.getElementById('preview');
+      img.src = url;
+      img.style.display = 'block';
+
+      const dl = document.getElementById('btnDownload');
+      dl.href = url;
+      dl.download = `photo_${photoCount}.jpg`;
+      dl.style.display = 'inline-block';
+
+      setStatus(`Фото #${photoCount} получено (${bytes.length} байт)`);
+    }
+
+    async function connectBT() {
+      if (!navigator.bluetooth) {
+        setStatus('Web Bluetooth не поддерживается. Открой в Chrome/Edge.');
+        return;
+      }
+      try {
+        setStatus('Выбор устройства...');
+        device = await navigator.bluetooth.requestDevice({
+          filters: [{ namePrefix: 'ESP32' }],
+          optionalServices: [SERVICE_UUID]
+        });
+
+        device.addEventListener('gattserverdisconnected', () => {
+          document.getElementById('btnSnap').disabled = true;
+          setStatus('Отключено');
+        });
+
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        rxChar = await service.getCharacteristic(RX_CHAR_UUID);
+        txChar = await service.getCharacteristic(TX_CHAR_UUID);
+
+        await txChar.startNotifications();
+        txChar.addEventListener('characteristicvaluechanged', handleChunk);
+
+        document.getElementById('btnSnap').disabled = false;
+        setStatus(`Подключено: ${device.name}`);
+      } catch (err) {
+        setStatus('Ошибка: ' + err.message);
+      }
+    }
+
+    async function sendSnap() {
+      if (!rxChar) return;
+      try {
+        const data = new TextEncoder().encode('SNAP\n');
+        await rxChar.writeValue(data);
+        setStatus('Запрос кадра отправлен...');
+      } catch (err) {
+        setStatus('Ошибка отправки: ' + err.message);
+      }
+    }
+  </script>
+</body>
+</html>
