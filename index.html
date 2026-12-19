@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ESP32-CAM BOOT Photo</title>
+  <style>
+    body { font-family: sans-serif; background: #111; color: #eee; text-align: center; margin: 20px; }
+    img { max-width: 95%; border-radius: 8px; border: 1px solid #333; background: #000; }
+    a, button { display: inline-block; margin: 10px 6px; padding: 10px 16px; font-size: 15px; border-radius: 6px; text-decoration: none; }
+    button { cursor: pointer; }
+    a { background: #2b6cb0; color: #fff; }
+  </style>
+</head>
+<body>
+  <h3>ESP32-CAM (BOOT -&gt; фото)</h3>
+  <div id="info">Загрузка...</div>
+  <div id="view"></div>
+  <div>
+    <button onclick="snap()">Снять сейчас</button>
+    <button onclick="refresh()">Обновить</button>
+  </div>
+  <script>
+    async function refresh() {
+      const r = await fetch('/meta', { cache: 'no-store' });
+      const m = await r.json();
+      const info = document.getElementById('info');
+      const view = document.getElementById('view');
+
+      if (!m.camOk) {
+        info.textContent = 'Ошибка инициализации камеры';
+        view.innerHTML = '';
+        return;
+      }
+      if (!m.hasPhoto) {
+        info.textContent = 'Фото ещё не снято. Нажми BOOT на плате или кнопку ниже.';
+        view.innerHTML = '';
+        return;
+      }
+      const name = `photo_${m.seq}.jpg`;
+      info.textContent = `Кадр #${m.seq} (${m.size} байт)`;
+      view.innerHTML = `<img src="/photo.jpg?v=${m.seq}"><br>` +
+        `<a href="/photo.jpg?dl=1" download="${name}">Скачать JPG</a>`;
+    }
+
+    async function snap() {
+      await fetch('/snap', { cache: 'no-store' });
+      await refresh();
+    }
+
+    refresh();
+  </script>
+</body>
+</html>
